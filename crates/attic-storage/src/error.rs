@@ -9,6 +9,24 @@ pub enum StorageError {
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
+    /// SQLite I/O failure during connection setup, before application writes.
+    #[error(
+        "SQLite connection I/O error during {operation} for {path:?} (attempts: {attempts}, OS error: {os_error:?}): {source}"
+    )]
+    SqliteConnectionIo {
+        /// Original SQLite failure, including its extended error code.
+        #[source]
+        source: Box<rusqlite::Error>,
+        /// Database being opened.
+        path: std::path::PathBuf,
+        /// Connection setup operation that failed.
+        operation: &'static str,
+        /// Windows thread's last OS error sampled at failure, not SQLite's VFS errno.
+        os_error: Option<i32>,
+        /// Number of connection setup attempts made.
+        attempts: usize,
+    },
+
     /// A schema migration failed.
     #[error("migration error: {message}")]
     Migration {
