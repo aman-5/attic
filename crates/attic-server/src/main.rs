@@ -464,18 +464,12 @@ impl AtticServer {
             "resolved Phase 8 resource configuration"
         );
 
-        if attic_storage::reset_outdated_catalog(db_path).map_err(ServerError::Storage)? {
-            warn!(
-                "index data from an older Attic schema was deleted; all repositories will be fully reindexed"
-            );
-        }
-        let (conn, pool) = attic_storage::open_db_with_pragmas(
+        let (conn, pool) = attic_storage::connection::open_catalog(
             db_path,
             effective.sqlite_cache_pages,
             effective.sqlite_mmap_bytes,
         )
         .map_err(ServerError::Storage)?;
-        attic_storage::migration::migrate_new_or_compatible_catalog(&conn)?;
         let queue = WriterQueue::new_with_config(
             conn,
             attic_storage::WriterConfig {
@@ -2617,7 +2611,28 @@ fn install_panic_hook() {
 /// `std::process::exit()` sidesteps this entirely: it terminates the process
 /// immediately, running no destructors at all, so the runtime's blocking drop
 /// (and whatever it might be stuck waiting on) never gets a chance to run.
+/// Route SQLite's own error log (`SQLITE_CONFIG_LOG`) into `tracing`.
+///
+/// Result codes like 1546 say *what* failed but not *why*. SQLite's VFS logs
+/// the exact OS error, the failing API (e.g. `winTruncate1`) and the file path
+/// through this hook, which is the only reliable source for the real cause.
+/// Must run before the first connection is opened.
+fn install_sqlite_error_log() {
+    fn log_callback(code: std::os::raw::c_int, message: &str) {
+        // IOERR 10, CORRUPT 11, FULL 13, CANTOPEN 14; BUSY/LOCKED is routine noise.
+        if matches!(code & 0xff, 10 | 11 | 13 | 14) {
+            tracing::warn!(sqlite_code = code, "SQLite: {message}");
+        }
+    }
+    // SAFETY: runs once at process start before any SQLite connection exists,
+    // as SQLITE_CONFIG_LOG requires; the callback is a plain fn.
+    if let Err(error) = unsafe { rusqlite::trace::config_log(Some(log_callback)) } {
+        eprintln!("SQLite error log hook not installed: {error}");
+    }
+}
+
 fn main() {
+    install_sqlite_error_log();
     if std::env::args_os().nth(1).is_some_and(|s| s == "egm") {
         std::process::exit(egm_cli::run(std::env::args_os().skip(2).collect()));
     }

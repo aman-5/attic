@@ -53,6 +53,33 @@ fn connection_error(
     }
 }
 
+/// Extended result codes that mean "the file is momentarily held by another
+/// handle or scanner" and are safe to retry with a fresh connection. Never
+/// includes FSYNC/WRITE/CORRUPT/FULL, which indicate real storage failures.
+fn is_transient_io_code(extended_code: i32) -> bool {
+    use rusqlite::ffi::{
+        SQLITE_IOERR_ACCESS, SQLITE_IOERR_LOCK, SQLITE_IOERR_SHMLOCK, SQLITE_IOERR_SHMMAP,
+        SQLITE_IOERR_SHMOPEN, SQLITE_IOERR_SHMSIZE, SQLITE_IOERR_TRUNCATE,
+    };
+    matches!(
+        extended_code,
+        SQLITE_IOERR_TRUNCATE
+            | SQLITE_IOERR_SHMOPEN
+            | SQLITE_IOERR_SHMSIZE
+            | SQLITE_IOERR_SHMLOCK
+            | SQLITE_IOERR_SHMMAP
+            | SQLITE_IOERR_LOCK
+            | SQLITE_IOERR_ACCESS
+    )
+}
+
+fn is_transient_sqlite_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(code, _) if is_transient_io_code(code.extended_code)
+    )
+}
+
 fn open_with_setup_retry(
     mut open: impl FnMut() -> Result<Connection, StorageError>,
     mut wait: impl FnMut(std::time::Duration),
@@ -70,17 +97,13 @@ fn open_with_setup_retry(
                 } = &mut error
                 {
                     *attempts = attempt;
-                    let truncate = matches!(
-                        source.as_ref(),
-                        rusqlite::Error::SqliteFailure(code, _)
-                            if code.extended_code == rusqlite::ffi::SQLITE_IOERR_TRUNCATE
-                    );
-                    if truncate && attempt <= CONNECTION_SETUP_BACKOFFS_MS.len() {
+                    if is_transient_sqlite_error(source)
+                        && attempt <= CONNECTION_SETUP_BACKOFFS_MS.len()
+                    {
                         tracing::warn!(
                             path = %path.display(),
                             operation,
                             attempt,
-                            sqlite_extended_code = rusqlite::ffi::SQLITE_IOERR_TRUNCATE,
                             os_error,
                             "SQLite connection setup failed; retrying with a fresh handle"
                         );
@@ -103,6 +126,90 @@ fn open_with_setup_retry(
         }
     }
     unreachable!("last setup attempt always returns its result")
+}
+
+/// Retry an idempotent catalog-open sequence on transient SQLite I/O errors,
+/// then report any remaining failure with the failing `operation`, path and
+/// attempt count instead of a bare "disk I/O error".
+///
+/// `step` must release every handle it opened when it returns an error, and
+/// must be safe to re-run (migrations are transactional and roll back).
+fn retry_catalog_open<T>(
+    path: &Path,
+    operation: &'static str,
+    mut step: impl FnMut() -> Result<T, StorageError>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<T, StorageError> {
+    for attempt in 1..=CONNECTION_SETUP_BACKOFFS_MS.len() + 1 {
+        let error = match step() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let transient = match &error {
+            StorageError::Sqlite(source) => is_transient_sqlite_error(source),
+            _ => false,
+        };
+        if transient && attempt <= CONNECTION_SETUP_BACKOFFS_MS.len() {
+            tracing::warn!(
+                path = %path.display(),
+                operation,
+                attempt,
+                "catalog open failed with transient SQLite I/O error; retrying with fresh handles"
+            );
+            wait(std::time::Duration::from_millis(
+                CONNECTION_SETUP_BACKOFFS_MS[attempt - 1],
+            ));
+            continue;
+        }
+        return Err(match error {
+            StorageError::Sqlite(source)
+                if matches!(
+                    &source,
+                    rusqlite::Error::SqliteFailure(code, _)
+                        if code.code == rusqlite::ErrorCode::SystemIoFailure
+                ) =>
+            {
+                #[cfg(windows)]
+                let os_error = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .filter(|code| *code != 0);
+                #[cfg(not(windows))]
+                let os_error = None;
+                StorageError::SqliteConnectionIo {
+                    source: Box::new(source),
+                    path: path.into(),
+                    operation,
+                    os_error,
+                    attempts: attempt,
+                }
+            }
+            other => other,
+        });
+    }
+    unreachable!("last attempt always returns its result")
+}
+
+/// Open the catalog database for the server: probe for an outdated schema,
+/// open the writer and reader pool, and verify/apply the schema.
+///
+/// The whole sequence is retried with fresh handles on transient file
+/// contention; every other failure is returned immediately and names the step.
+pub fn open_catalog(
+    path: &Path,
+    cache_pages: i64,
+    mmap_bytes: u64,
+) -> Result<(Connection, DbPool), StorageError> {
+    retry_catalog_open(
+        path,
+        "open catalog",
+        || {
+            crate::migration::reset_outdated_catalog(path)?;
+            let (conn, pool) = open_db_with_pragmas(path, cache_pages, mmap_bytes)?;
+            crate::migration::migrate_new_or_compatible_catalog(&conn)?;
+            Ok((conn, pool))
+        },
+        std::thread::sleep,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -734,6 +841,94 @@ mod tests {
             assert_eq!(attempts, 1);
             assert!(std::error::Error::source(&error).is_some());
         }
+    }
+
+    #[test]
+    fn catalog_open_retries_bare_transient_io_and_names_the_step_when_exhausted() {
+        let path = Path::new("catalog.db");
+        let bare = |code: i32| {
+            StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+
+        let mut calls = 0;
+        let mut waits = 0;
+        let value = retry_catalog_open(
+            path,
+            "open catalog",
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(bare(rusqlite::ffi::SQLITE_IOERR_TRUNCATE))
+                } else {
+                    Ok(7)
+                }
+            },
+            |_| waits += 1,
+        )
+        .unwrap();
+        assert_eq!((value, calls, waits), (7, 3, 2));
+
+        let mut calls = 0;
+        let error = retry_catalog_open::<()>(
+            path,
+            "open catalog",
+            || {
+                calls += 1;
+                Err(bare(rusqlite::ffi::SQLITE_IOERR_TRUNCATE))
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(calls, 5);
+        match error {
+            StorageError::SqliteConnectionIo {
+                operation,
+                attempts,
+                ..
+            } => assert_eq!((operation, attempts), ("open catalog", 5)),
+            other => panic!("lost step diagnostics: {other}"),
+        }
+
+        let mut calls = 0;
+        let error = retry_catalog_open::<()>(
+            path,
+            "open catalog",
+            || {
+                calls += 1;
+                Err(bare(rusqlite::ffi::SQLITE_IOERR_FSYNC))
+            },
+            |_| panic!("FSYNC must not be retried"),
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(matches!(
+            error,
+            StorageError::SqliteConnectionIo { attempts: 1, .. }
+        ));
+    }
+
+    /// A truncating checkpoint and VACUUM must succeed while another
+    /// connection holds the catalog open with mmap enabled.
+    #[test]
+    fn open_catalog_survives_reader_and_truncating_checkpoint() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("catalog.db");
+        let (writer, pool) = open_catalog(&path, DEFAULT_CACHE_PAGES, DEFAULT_MMAP_BYTES).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS t(x BLOB); INSERT INTO t VALUES (zeroblob(100000));",
+            )
+            .unwrap();
+        pool.with_reader(|c| {
+            c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get::<_, i64>(0))
+                .map_err(Into::into)
+        })
+        .unwrap();
+        writer.execute_batch("DELETE FROM t;").unwrap();
+        run_maintenance(&writer, true, true).expect("truncate/vacuum with live reader");
     }
 
     #[test]
