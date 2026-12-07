@@ -20,6 +20,7 @@ mod tools;
 mod validate;
 mod workspace_stores;
 
+use anyhow::Context;
 use attic_discovery::{
     DiscoveryPolicy, GlobRule, SecretScanDecision, canonicalize_within_root,
     preprocess_file_content, security::is_security_forbidden,
@@ -2827,7 +2828,7 @@ pub(crate) fn build_server_and_enricher(
     db_path: &std::path::Path,
     paths: &attic_core::AtticPaths,
 ) -> anyhow::Result<AtticServer> {
-    let mut server = AtticServer::new(db_path)?;
+    let mut server = AtticServer::new(db_path).context("opening catalog and spec stores")?;
     let has_legacy_payload = server.pool.with_reader(|conn| {
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM core_retrieval_units LIMIT 1)",
@@ -2843,9 +2844,10 @@ pub(crate) fn build_server_and_enricher(
     }
 
     // Verify database integrity and foreign key consistency
-    let (verify_conn, _verify_pool) = attic_storage::open_db(db_path)
-        .map_err(|e| anyhow::anyhow!("failed to open verification connection: {e}"))?;
-    let integrity_violations = attic_storage::connection::verify_connection(&verify_conn)?;
+    let (verify_conn, _verify_pool) =
+        attic_storage::open_db(db_path).context("opening catalog verification connection")?;
+    let integrity_violations = attic_storage::connection::verify_connection(&verify_conn)
+        .context("verifying catalog integrity")?;
     drop(verify_conn);
     if !integrity_violations.is_empty() {
         for v in &integrity_violations {
@@ -2856,7 +2858,7 @@ pub(crate) fn build_server_and_enricher(
         ));
     }
     attic_incremental::run_startup_recovery(&server.pool, &server.writer)
-        .map_err(|error| anyhow::anyhow!("catalog recovery failed: {error}"))?;
+        .context("recovering catalog tasks")?;
     server.stores = Some(Arc::new(
         attic_storage::RepositoryStoreManager::open_with_catalog_writer(
             db_path,
@@ -2889,7 +2891,7 @@ pub(crate) fn build_server_and_enricher(
         .send(move |conn| {
             attic_storage::repo_eviction::sync_workspace_membership(conn, &startup_writer_roots)
         })
-        .map_err(|e| anyhow::anyhow!("startup workspace membership sync failed: {e}"))?;
+        .context("synchronizing startup workspace membership")?;
     info!(
         configured = config_source != ConfigSource::Unconfigured,
         source = ?config_source,

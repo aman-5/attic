@@ -11,8 +11,54 @@ pub(crate) struct StartupServer {
 enum State {
     Initializing,
     Ready(Box<AtticServer>),
-    Failed(String),
+    Failed(Value),
     Stopping,
+}
+
+fn initialization_failure(error: &anyhow::Error) -> Value {
+    let mut failure = json!({
+        "status": "failed",
+        "content_available": false,
+        "retryable": false,
+        "error": format!("{error:#}"),
+        "process_id": std::process::id(),
+        "recovery": "Preserve database, WAL and SHM files; inspect startup diagnostics before restarting."
+    });
+    for cause in error.chain() {
+        if let Some(StorageError::SqliteConnectionIo {
+            source,
+            path,
+            operation,
+            os_error,
+            attempts,
+        }) = cause.downcast_ref::<StorageError>()
+            && let rusqlite::Error::SqliteFailure(code, _) = source.as_ref()
+        {
+            failure["database_path"] = json!(path);
+            failure["operation"] = json!(operation);
+            failure["os_error"] = json!(os_error);
+            failure["os_error_source"] = json!("thread_last_os_error; not SQLite VFS errno");
+            failure["attempts"] = json!(attempts);
+            failure["sqlite_extended_code"] = json!(code.extended_code);
+            failure["sqlite_primary_code"] = json!(code.extended_code & 0xff);
+            if code.extended_code == rusqlite::ffi::SQLITE_IOERR_TRUNCATE {
+                failure["code"] = json!("SQLITE_IOERR_TRUNCATE");
+                if *attempts > 1 {
+                    failure["recovery"] = json!(
+                        "Connection setup retries exhausted. Preserve database, WAL and SHM files; inspect file-sharing/storage conditions before restarting."
+                    );
+                }
+            }
+            break;
+        }
+        if let Some(rusqlite::Error::SqliteFailure(code, _)) =
+            cause.downcast_ref::<rusqlite::Error>()
+        {
+            failure["sqlite_extended_code"] = json!(code.extended_code);
+            failure["sqlite_primary_code"] = json!(code.extended_code & 0xff);
+        }
+    }
+    failure
 }
 
 fn spec_advertised(db_path: &Path) -> bool {
@@ -46,11 +92,13 @@ impl StartupServer {
                 Ok(Ok(server)) => State::Ready(Box::new(server)),
                 Ok(Err(error)) => {
                     error!("index initialization failed; content unavailable: {error:#}");
-                    State::Failed(format!("{error:#}"))
+                    State::Failed(initialization_failure(&error))
                 }
                 Err(error) => {
                     error!("index initialization task failed: {error}");
-                    State::Failed(format!("initialization task failed: {error}"))
+                    State::Failed(initialization_failure(
+                        &anyhow::Error::new(error).context("initialization task failed"),
+                    ))
                 }
             };
             *shared.write().unwrap_or_else(|e| e.into_inner()) = next;
@@ -81,12 +129,7 @@ impl StartupServer {
                 "retry_after_ms": 1000,
                 "message": "Verifying local indexes. MCP remains connected; content is not served before verification completes."
             })),
-            State::Failed(reason) => Err(json!({
-                "status": "failed",
-                "content_available": false,
-                "retryable": false,
-                "error": reason,
-            })),
+            State::Failed(failure) => Err(failure.clone()),
             State::Stopping => Err(json!({
                 "status": "stopping",
                 "content_available": false,
@@ -145,6 +188,14 @@ impl ServerHandler for StartupServer {
         request: CallToolRequestParams,
         cx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        if request.name.as_ref() == "logging" {
+            let args = request.arguments.unwrap_or_default().into_iter().collect();
+            return Ok(match AtticServer::handle_logging(&args) {
+                Ok(result) => result,
+                Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
+            }
+            .into());
+        }
         match self.engine() {
             Ok(server) => server.call_tool(request, cx).await,
             Err(state) => {
@@ -164,6 +215,70 @@ impl ServerHandler for StartupServer {
 mod tests {
     use super::*;
     use rmcp::ServiceExt;
+
+    #[test]
+    fn initialization_failure_preserves_typed_sqlite_diagnostics() {
+        let error = anyhow::Error::new(ServerError::Storage(StorageError::SqliteConnectionIo {
+            source: Box::new(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_TRUNCATE),
+                None,
+            )),
+            path: "catalog.db".into(),
+            operation: "configure connection pragmas",
+            os_error: Some(1224),
+            attempts: 5,
+        }))
+        .context("opening catalog");
+        let failure = initialization_failure(&error);
+        assert_eq!(failure["sqlite_extended_code"], 1546);
+        assert_eq!(failure["sqlite_primary_code"], 10);
+        assert_eq!(failure["code"], "SQLITE_IOERR_TRUNCATE");
+        assert_eq!(failure["database_path"], "catalog.db");
+        assert_eq!(failure["operation"], "configure connection pragmas");
+        assert_eq!(failure["os_error"], 1224);
+        assert_eq!(failure["attempts"], 5);
+        assert_eq!(failure["retryable"], false);
+    }
+
+    #[tokio::test]
+    async fn logging_remains_callable_while_initialization_has_failed() {
+        let server = StartupServer::initialize(|| anyhow::bail!("verification rejected index"));
+        let task = server.initialization.lock().unwrap().take().unwrap();
+        task.await.unwrap();
+        let (client_transport, server_transport) = tokio::io::duplex(64 * 1024);
+        let endpoint = server.clone();
+        let serving = tokio::spawn(async move {
+            let running = endpoint.serve(server_transport).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_transport).await.unwrap();
+        let response = client
+            .call_tool(CallToolRequestParams::new("logging"))
+            .await
+            .unwrap();
+        assert_eq!(response.is_error, Some(true));
+        assert!(
+            response.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("missing 'action'")
+        );
+        for name in ["status", "egm", "context"] {
+            let response = client
+                .call_tool(CallToolRequestParams::new(name))
+                .await
+                .unwrap();
+            let text = response.content[0].as_text().unwrap();
+            let failure: Value = serde_json::from_str(&text.text).unwrap();
+            assert_eq!(failure["status"], "failed");
+            assert_eq!(failure["content_available"], false);
+            assert_eq!(response.is_error.unwrap_or(false), name != "status");
+        }
+        client.cancel().await.unwrap();
+        serving.await.unwrap();
+        server.shutdown("test").await;
+    }
 
     #[test]
     fn spec_discovery_uses_default_and_respects_explicit_disable() {

@@ -18,6 +18,93 @@ use attic_core::{ensure_private_dir, set_private_file_permissions, write_private
 
 use crate::error::StorageError;
 
+const CONNECTION_SETUP_BACKOFFS_MS: &[u64] = &[100, 250, 500, 1_000];
+
+fn connection_error(
+    conn: &Connection,
+    operation: &'static str,
+    source: rusqlite::Error,
+) -> StorageError {
+    if matches!(
+        &source,
+        rusqlite::Error::SqliteFailure(error, _)
+            if error.code == rusqlite::ErrorCode::SystemIoFailure
+    ) {
+        // This safe sample is not SQLite's VFS errno; report its provenance.
+        #[cfg(windows)]
+        let os_error = std::io::Error::last_os_error()
+            .raw_os_error()
+            .filter(|code| *code != 0);
+        #[cfg(not(windows))]
+        let os_error = None;
+        StorageError::SqliteConnectionIo {
+            source: Box::new(source),
+            path: conn
+                .path()
+                .map(Path::new)
+                .unwrap_or(Path::new(":memory:"))
+                .into(),
+            operation,
+            os_error,
+            attempts: 1,
+        }
+    } else {
+        source.into()
+    }
+}
+
+fn open_with_setup_retry(
+    mut open: impl FnMut() -> Result<Connection, StorageError>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<Connection, StorageError> {
+    for attempt in 1..=CONNECTION_SETUP_BACKOFFS_MS.len() + 1 {
+        match open() {
+            Ok(conn) => return Ok(conn),
+            Err(mut error) => {
+                let retry = if let StorageError::SqliteConnectionIo {
+                    source,
+                    path,
+                    operation,
+                    os_error,
+                    attempts,
+                } = &mut error
+                {
+                    *attempts = attempt;
+                    let truncate = matches!(
+                        source.as_ref(),
+                        rusqlite::Error::SqliteFailure(code, _)
+                            if code.extended_code == rusqlite::ffi::SQLITE_IOERR_TRUNCATE
+                    );
+                    if truncate && attempt <= CONNECTION_SETUP_BACKOFFS_MS.len() {
+                        tracing::warn!(
+                            path = %path.display(),
+                            operation,
+                            attempt,
+                            sqlite_extended_code = rusqlite::ffi::SQLITE_IOERR_TRUNCATE,
+                            os_error,
+                            "SQLite connection setup failed; retrying with a fresh handle"
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !retry {
+                    return Err(error);
+                }
+                // `open` has dropped its failed connection. Never replay migrations
+                // or application transactions, only idempotent connection setup.
+                wait(std::time::Duration::from_millis(
+                    CONNECTION_SETUP_BACKOFFS_MS[attempt - 1],
+                ));
+            }
+        }
+    }
+    unreachable!("last setup attempt always returns its result")
+}
+
 // ---------------------------------------------------------------------------
 // Pool capacity
 // ---------------------------------------------------------------------------
@@ -256,9 +343,12 @@ pub fn configure_connection_with_pragmas(
         PRAGMA busy_timeout       = 5000;
         PRAGMA temp_store         = MEMORY;
         ",
-    )?;
-    conn.pragma_update(None, "cache_size", cache_pages)?;
-    conn.pragma_update(None, "mmap_size", mmap_bytes as i64)?;
+    )
+    .map_err(|error| connection_error(conn, "configure connection pragmas", error))?;
+    conn.pragma_update(None, "cache_size", cache_pages)
+        .map_err(|error| connection_error(conn, "set cache_size", error))?;
+    conn.pragma_update(None, "mmap_size", mmap_bytes as i64)
+        .map_err(|error| connection_error(conn, "set mmap_size", error))?;
     Ok(())
 }
 
@@ -283,10 +373,15 @@ pub fn open_rw_with_pragmas(
     cache_pages: i64,
     mmap_bytes: u64,
 ) -> Result<Connection, StorageError> {
-    let conn = Connection::open(path)?;
-    set_private_file_permissions(path)?;
-    configure_connection_with_pragmas(&conn, cache_pages, mmap_bytes)?;
-    Ok(conn)
+    open_with_setup_retry(
+        || {
+            let conn = Connection::open(path)?;
+            set_private_file_permissions(path)?;
+            configure_connection_with_pragmas(&conn, cache_pages, mmap_bytes)?;
+            Ok(conn)
+        },
+        std::thread::sleep,
+    )
 }
 
 /// Open a read-only connection at `path` with explicit `cache_size`/
@@ -296,12 +391,17 @@ pub fn open_ro_with_pragmas(
     cache_pages: i64,
     mmap_bytes: u64,
 ) -> Result<Connection, StorageError> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    configure_connection_with_pragmas(&conn, cache_pages, mmap_bytes)?;
-    Ok(conn)
+    open_with_setup_retry(
+        || {
+            let conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            configure_connection_with_pragmas(&conn, cache_pages, mmap_bytes)?;
+            Ok(conn)
+        },
+        std::thread::sleep,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -528,6 +628,113 @@ pub fn open_db_with_pragmas(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn setup_io_error(code: i32) -> StorageError {
+        StorageError::SqliteConnectionIo {
+            source: Box::new(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            )),
+            path: "catalog.db".into(),
+            operation: "configure connection pragmas",
+            os_error: Some(1224),
+            attempts: 1,
+        }
+    }
+
+    #[test]
+    fn connection_setup_retries_truncate_with_fresh_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("setup.db");
+        let mut attempts = 0;
+        let mut waits = Vec::new();
+        let conn = open_with_setup_retry(
+            || {
+                attempts += 1;
+                let conn = Connection::open(&path)?;
+                if attempts == 1 {
+                    return Err(setup_io_error(rusqlite::ffi::SQLITE_IOERR_TRUNCATE));
+                }
+                configure_connection(&conn)?;
+                Ok(conn)
+            },
+            |duration| {
+                // A failed setup must release its file handle before retrying.
+                let moved = dir.path().join("released.db");
+                fs::rename(&path, &moved).unwrap();
+                fs::rename(&moved, &path).unwrap();
+                waits.push(duration);
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(waits, [std::time::Duration::from_millis(100)]);
+        assert_eq!(
+            conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+    }
+
+    #[test]
+    fn connection_setup_truncate_retry_is_bounded_and_preserves_diagnostics() {
+        let mut attempts = 0;
+        let mut waits = Vec::new();
+        let error = open_with_setup_retry(
+            || {
+                attempts += 1;
+                Err(setup_io_error(rusqlite::ffi::SQLITE_IOERR_TRUNCATE))
+            },
+            |duration| waits.push(duration),
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 5);
+        assert_eq!(waits.len(), 4);
+        match error {
+            StorageError::SqliteConnectionIo {
+                source,
+                os_error,
+                attempts,
+                ..
+            } => {
+                let rusqlite::Error::SqliteFailure(code, _) = source.as_ref() else {
+                    panic!("lost SQLite failure");
+                };
+                assert_eq!(code.extended_code, 1546);
+                assert_eq!(os_error, Some(1224));
+                assert_eq!(attempts, 5);
+            }
+            other => panic!("lost setup diagnostics: {other}"),
+        }
+    }
+
+    #[test]
+    fn connection_setup_does_not_retry_other_io_or_permanent_failures() {
+        for code in [
+            rusqlite::ffi::SQLITE_IOERR_FSYNC,
+            rusqlite::ffi::SQLITE_CORRUPT,
+            rusqlite::ffi::SQLITE_FULL,
+        ] {
+            let mut attempts = 0;
+            let error = open_with_setup_retry(
+                || {
+                    attempts += 1;
+                    Err(if code == rusqlite::ffi::SQLITE_IOERR_FSYNC {
+                        setup_io_error(code)
+                    } else {
+                        StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error::new(code),
+                            None,
+                        ))
+                    })
+                },
+                |_| panic!("unsafe retry of error {code}"),
+            )
+            .unwrap_err();
+            assert_eq!(attempts, 1);
+            assert!(std::error::Error::source(&error).is_some());
+        }
+    }
 
     #[test]
     fn in_memory_connection_configures_without_error() {

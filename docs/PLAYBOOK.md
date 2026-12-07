@@ -241,6 +241,16 @@ retrieval and are not automatically deleted.
 | Store verification takes too long | Keep the daemon running and retry content requests after `status` reports readiness; do not remove SQLite files while the daemon is active |
 | Integrity check fails | Do not overwrite or delete the affected store. Preserve the files and backups, capture stderr/status, then diagnose or restore from a verified backup |
 | "schema version not supported" | Preserve the database and use a binary compatible with its schema; do not reset unknown schemas |
+| SQLite error 1546 (`SQLITE_IOERR_TRUNCATE`) during connection setup | Attic closes the failed handle and retries setup up to five times, with 100/250/500/1000 ms backoffs. No migrations or application writes are replayed. If setup still fails, inspect `status` for database path, operation, SQLite code, OS error (when available), and attempt count. Preserve database/WAL/SHM files; diagnose file-sharing or storage conditions before restarting |
+
+The `logging` tool remains available during initialization and after a startup
+failure. Enable it before reproducing a failure to capture subsequent diagnostics;
+it cannot reconstruct an earlier OS error. `os_error_source` identifies the safe
+Windows thread-last-error sample; it is not SQLite's authoritative VFS errno.
+A failed startup stays unavailable
+after connection-setup retries are exhausted. Restarting a relay alone does not
+replace the shared daemon. A sleep/resume correlation is not proof of the
+underlying filesystem failure, and error 1546 is not an fsync failure.
 
 Attic never writes into a workspace, so recovery does not alter source files.
 Legacy databases and model files are not automatically migrated or deleted.
