@@ -40,7 +40,7 @@ fn with_freshness_args(mut v: Value) -> Value {
 /// Shared tail of index-reading tool descriptions.
 const FRESHNESS_NOTE: &str = " FRESHNESS: before reading, Attic checks the saved files of every \
      repository it reads (Git or plain folder) and re-indexes anything that changed; the \
-     response's `freshness` block names the code (branch/commit or folder fingerprint) and \
+     response's `freshness` block names the code (branch/commit) of re-indexed repositories and \
      carries `version_token`. Errors are JSON {code, retryable}: SOURCE_CHANGING, \
      SOURCE_UNAVAILABLE, INDEX_NOT_READY, TIMEOUT (retry), VERSION_EXPIRED (restart the \
      answer), BRANCH_MISMATCH.";

@@ -284,8 +284,9 @@ whether an answer is current.
 
 - Unchanged files are recognized by size, timestamps and file id without being
   read (Git's racy-file rule protects edits made right after a check).
-- Every response carries a `freshness` block: which code was used
-  (`branch` + `commit`, or a folder fingerprint) and a `version_token`.
+- Every response carries a `freshness` block: a `version_token`, how many
+  repositories were verified, and the `branch` + `commit` of those that were
+  re-indexed or have unreadable files.
   Pass the token to later calls of the same answer; if the code changed in
   between, the call fails with `VERSION_EXPIRED` instead of mixing versions.
   When the full block does not fit `max_bytes`, `context` keeps the answer and

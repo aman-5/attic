@@ -164,13 +164,21 @@ impl GatePass {
         Ok(block.to_string().len())
     }
 
-    /// The `freshness` block attached to every gated response.
+    /// The `freshness` block attached to every gated response. Lists only
+    /// repositories that were re-indexed or have uncertain files.
     pub(crate) fn to_json(&self, token: &VersionToken) -> Value {
         json!({
             "version_token": token.encode(),
-            "repositories": self.repos.iter().map(|r| json!({
+            "verified_repository_count": self.repos.len(),
+            "repositories": self.repos.iter().filter(|r| {
+                r.outcome.files_reindexed > 0 || !r.outcome.uncertain.is_empty()
+            }).map(|r| json!({
                 "repository_id": r.id,
-                "source_label": r.outcome.source_label,
+                "source_label": {
+                    "kind": r.outcome.source_label.kind,
+                    "branch": r.outcome.source_label.branch,
+                    "commit": r.outcome.source_label.commit,
+                },
                 "verification": {
                     "status": if r.outcome.full_hash { "full_hash" } else { "verified" },
                     "checked_at_ms": chrono_ms(),
@@ -541,9 +549,12 @@ impl AtticServer {
 /// The `freshness` block without per-repository detail: the token and counts
 /// still prove which version was read.
 pub(crate) fn compact_freshness(freshness: &Value) -> Value {
+    let repository_count = freshness["verified_repository_count"]
+        .as_u64()
+        .unwrap_or_else(|| freshness["repositories"].as_array().map_or(0, Vec::len) as u64);
     json!({
         "version_token": freshness["version_token"],
-        "repository_count": freshness["repositories"].as_array().map_or(0, Vec::len),
+        "repository_count": repository_count,
         "unavailable_repositories": freshness["unavailable_repositories"],
         "detail_omitted": "response_limit",
     })
