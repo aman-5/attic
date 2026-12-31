@@ -1853,6 +1853,16 @@ fn server_info(planning_enabled: bool) -> InitializeResult {
     info
 }
 
+/// Tools advertised to clients. The EGM tools stay callable, but are listed
+/// only while EGM is enabled.
+fn listed_tools(planning_enabled: bool) -> Vec<rmcp::model::Tool> {
+    let mut tools = make_tools();
+    if !planning_enabled {
+        tools.retain(|tool| !matches!(tool.name.as_ref(), "egm" | "answer_review"));
+    }
+    tools
+}
+
 impl ServerHandler for AtticServer {
     fn get_info(&self) -> InitializeResult {
         server_info(self.attic_config.planning.enabled)
@@ -1863,7 +1873,7 @@ impl ServerHandler for AtticServer {
         _request: Option<PaginatedRequestParams>,
         _cx: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>> + Send {
-        let mut tools = make_tools();
+        let mut tools = listed_tools(self.attic_config.planning.enabled);
         if self.spec.is_some() {
             tools.push(spec_tool::tool());
         }

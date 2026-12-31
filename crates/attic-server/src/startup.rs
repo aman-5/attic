@@ -173,7 +173,7 @@ impl ServerHandler for StartupServer {
         if let Ok(server) = self.engine() {
             return server.list_tools(request, cx).await;
         }
-        let mut tools = make_tools();
+        let mut tools = listed_tools(self.spec_advertised);
         if self.spec_advertised {
             tools.push(spec_tool::tool());
         }

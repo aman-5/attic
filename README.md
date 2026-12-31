@@ -332,7 +332,7 @@ explicit dependency contracts remain grounded in source evidence.
 
 | Tool | What it does |
 |---|---|
-| `egm` | Always-available EGM activation status, user enable/disable commands, and mode-aware host reviewer guidance |
+| `egm` | EGM activation status (listed, like `answer_review`, only while EGM is enabled), user enable/disable commands, and mode-aware host reviewer guidance |
 | `answer_review` | Deliver bounded sanitized source evidence and finalize clean or explicitly limited host-attested codebase-answer reviews |
 | `context` | Evidence-backed answers (`FAST` / `NORMAL` / `DEEP`), lexical `SEARCH`, or bounded syntactic `REFERENCES` |
 | `file` | Bounded, secret-scanned live-file ranges (or up to 16 `ranges` in one call), JSON pointers and indexed units; JSON outlines and in-file literal/regex search |
