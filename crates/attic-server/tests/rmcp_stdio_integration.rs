@@ -207,7 +207,11 @@ async fn egm_spec_off_and_full_enabled_flow_over_official_client() {
             .unwrap()
             .unwrap();
         assert!(!tools.iter().any(|t| t.name == "spec"));
-        assert!(tools.iter().any(|t| t.name == "egm"));
+        assert!(
+            !tools
+                .iter()
+                .any(|t| t.name == "egm" || t.name == "answer_review")
+        );
         let activation = call_tool_text(&mut srv, "egm", serde_json::json!({}))
             .await
             .unwrap();

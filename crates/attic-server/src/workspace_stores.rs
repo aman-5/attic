@@ -1240,6 +1240,8 @@ mod tests {
                 "{mode}: {answer}"
             );
         }
+        // Unchanged repositories are not listed, so give this check a change.
+        std::fs::write(root.join("deep.rs"), "pub fn deep_token() {}\n").unwrap();
         let deep = call(
             &server,
             "context",
@@ -1255,6 +1257,10 @@ mod tests {
             deep["freshness"]["repositories"][0]["verification"]["status"],
             "full_hash"
         );
+        let token = deep["freshness"]["version_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
 
         // S14: the code changed between two calls of one answer.
         std::fs::write(root.join("lib.rs"), "pub fn third_token() {}\n").unwrap();
@@ -1290,6 +1296,65 @@ mod tests {
         let err: Value = serde_json::from_str(&err).expect("structured error");
         assert_eq!(err["code"], "BRANCH_MISMATCH");
         assert_eq!(err["retryable"], false);
+    }
+
+    /// Two indexed repositories, `one` and `two`, one file each.
+    fn two_repositories(dir: &tempfile::TempDir) -> (AtticServer, [String; 2]) {
+        let server = managed_server(dir);
+        let ids = ["one", "two"].map(|name| {
+            let root = dir.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("lib.rs"), "pub fn paired_token() {}\n").unwrap();
+            server.active_roots.write().unwrap().push(root.clone());
+            server.bootstrap_workspace(&root).unwrap()
+        });
+        (server, ids)
+    }
+
+    #[test]
+    fn freshness_lists_only_repositories_that_changed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (server, ids) = two_repositories(&dir);
+        let active = HashSet::from(ids.clone());
+        let ask = || {
+            let args = [("query", json!("paired_token")), ("mode", json!("SEARCH"))];
+            call(&server, "context", &args, &active).unwrap()["freshness"].clone()
+        };
+        std::fs::write(dir.path().join("two").join("new.rs"), "pub fn added() {}\n").unwrap();
+        let changed = ask();
+        assert_eq!(changed["verified_repository_count"], 2);
+        assert_eq!(changed["repositories"].as_array().unwrap().len(), 1);
+        assert_eq!(changed["repositories"][0]["repository_id"], ids[1]);
+        assert!(
+            changed["repositories"][0]["source_label"]
+                .get("content_fingerprint")
+                .is_none()
+        );
+        let unchanged = ask();
+        assert_eq!(unchanged["verified_repository_count"], 2);
+        assert_eq!(unchanged["repositories"], json!([]));
+        assert_eq!(unchanged["version_token"], changed["version_token"]);
+    }
+
+    #[test]
+    fn naming_a_repository_checks_only_that_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (server, ids) = two_repositories(&dir);
+        let active = HashSet::from(ids.clone());
+        let ask = |extra: &[(&str, Value)]| {
+            let mut args = vec![("query", json!("paired_token")), ("mode", json!("NORMAL"))];
+            args.extend_from_slice(extra);
+            call(&server, "context", &args, &active).unwrap()
+        };
+        let named = ask(&[("repository_id", json!(ids[0]))]);
+        assert_eq!(named["freshness"]["verified_repository_count"], 1);
+        assert_eq!(
+            named["relationships_freshness"],
+            "only the named repository was checked"
+        );
+        let all = ask(&[]);
+        assert_eq!(all["freshness"]["verified_repository_count"], 2);
+        assert!(all.get("relationships_freshness").is_none());
     }
 
     #[test]
@@ -1687,9 +1752,10 @@ mod tests {
         let reindexed: u64 = results
             .iter()
             .map(|r| {
+                // Callers that found nothing left to index list no repository.
                 r["freshness"]["repositories"][0]["verification"]["files_reindexed"]
                     .as_u64()
-                    .unwrap()
+                    .unwrap_or(0)
             })
             .sum();
         assert!(reindexed >= 1, "the change was indexed");
