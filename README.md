@@ -288,6 +288,9 @@ whether an answer is current.
   (`branch` + `commit`, or a folder fingerprint) and a `version_token`.
   Pass the token to later calls of the same answer; if the code changed in
   between, the call fails with `VERSION_EXPIRED` instead of mixing versions.
+  When the full block does not fit `max_bytes`, `context` keeps the answer and
+  shortens the block to the token, a repository count and unavailable
+  repositories, marked `detail_omitted: "response_limit"`.
 - `expected_branch` / `expected_commit` refuse with `BRANCH_MISMATCH` when a
   different branch is checked out.
 - `at_commit` answers from a named commit (e.g. the deployed production SHA)
@@ -416,6 +419,11 @@ SEARCH and REFERENCES, and 256 KiB for DEEP. Pass `max_bytes` (8192-262144)
 to lower the cap for one call; it never raises the mode cap. Omitted material
 and narrowing or continuation guidance appear in `response_budget`.
 See [response quality and latency diagnosis](docs/PERFORMANCE.md).
+
+Across several repositories, `SEARCH` hits and answer excerpts are ordered by
+how many of the query's words they contain, then by score. A repository whose
+best match contains fewer words than the overall best contributes one hit or
+excerpt; pass `repository` to see the rest of it.
 
 `SEARCH` combines adjacent terms with ranked OR; `match_mode: "all"` restores
 strict adjacent-term matching. Quoted phrases, uppercase `AND`/`OR`/binary

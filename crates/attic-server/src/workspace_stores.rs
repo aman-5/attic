@@ -639,6 +639,7 @@ impl AtticServer {
                         .cloned()
                         .collect(),
                     unavailable: pass.unavailable.clone(),
+                    reserved_bytes: pass.reserved_bytes(args)?,
                     started,
                     diagnostics,
                     search,
@@ -658,6 +659,7 @@ impl AtticServer {
         let ManagedContextScope {
             ids,
             unavailable,
+            reserved_bytes,
             started,
             diagnostics,
             search,
@@ -754,11 +756,7 @@ impl AtticServer {
                         }));
                     }
                     if let Some(results) = outcome["results"].as_array() {
-                        for (rank, item) in results.iter().enumerate() {
-                            let mut item = item.clone();
-                            item["workspace_rank_score"] = json!(1.0 / (61 + rank) as f64);
-                            lexical_results.push(item);
-                        }
+                        lexical_results.extend(results.iter().cloned());
                     }
                 } else {
                     if let Some(document) = document {
@@ -807,24 +805,14 @@ impl AtticServer {
         }
         let catalog_ms = catalog_started.elapsed().as_secs_f64() * 1000.0;
         let aggregation_started = std::time::Instant::now();
+        let mut withheld_results = 0;
         if search {
-            lexical_results.sort_by(|a, b| {
-                b["workspace_rank_score"]
-                    .as_f64()
-                    .partial_cmp(&a["workspace_rank_score"].as_f64())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| {
-                        a["repository_id"]
-                            .as_str()
-                            .cmp(&b["repository_id"].as_str())
-                    })
-            });
             let limit = args
                 .get("max_results")
                 .and_then(Value::as_u64)
                 .unwrap_or(25) as usize;
-            lexical_results =
-                crate::handlers::search::collapse_search_results(lexical_results, limit);
+            (lexical_results, withheld_results) =
+                crate::handlers::search::merge_repository_results(lexical_results, limit);
         }
         let mut payload = crate::handlers::context::aggregate_context_answers(
             &outputs,
@@ -844,6 +832,16 @@ impl AtticServer {
             } else {
                 Value::Null
             };
+            if withheld_results > 0 {
+                payload["response_budget"] = json!({
+                    "max_bytes": crate::handlers::context::response_limit(args),
+                    "truncated": true,
+                    "omitted_evidence": 0,
+                    "omitted_claims": 0,
+                    "omitted_results": withheld_results,
+                    "continuation": "Repositories matching fewer query words show one hit each. Pass repository to see the rest of one.",
+                });
+            }
         } else {
             payload["search_diagnostics"] = Value::Null;
         }
@@ -870,10 +868,12 @@ impl AtticServer {
             "context_bytes": payload["context"].as_str().map_or(0, str::len),
         });
         if !search {
-            crate::handlers::context::apply_document_budget(
+            crate::handlers::context::apply_workspace_document_budget(
                 &mut payload,
                 &documents,
                 crate::handlers::context::response_limit(args),
+                reserved_bytes,
+                args,
             )?;
         }
         crate::handlers::context::context_response_bounded(
@@ -902,6 +902,8 @@ fn latest_catalog_version(conn: &rusqlite::Connection) -> Result<Option<String>,
 pub(crate) struct ManagedContextScope {
     ids: Vec<String>,
     unavailable: Vec<Value>,
+    /// Room the answer leaves for the freshness block.
+    reserved_bytes: usize,
     started: std::time::Instant,
     diagnostics: bool,
     search: bool,
@@ -918,7 +920,7 @@ mod tests {
             attic_storage::RepositoryStoreManager::open_with_catalog_writer(
                 &server.db_path,
                 dir.path(),
-                4,
+                MAX_ACTIVE_REPOSITORY_STORES,
                 server.writer.clone(),
             )
             .unwrap(),
@@ -967,6 +969,163 @@ mod tests {
             .iter()
             .filter_map(|c| c.as_text().map(|t| t.text.clone()))
             .collect())
+    }
+
+    const RANKING_QUERY: &str = "payment refund ledger settlement";
+
+    /// `count` repositories that all use the common words "payment" and
+    /// "refund" in ten files each; only the returned one also covers the
+    /// other query words, in ten files.
+    ///
+    /// `keyword` starts every file. A shared one such as `pub fn ` makes each
+    /// answer carry a long disclosure of ambiguous definitions; an empty one
+    /// yields many short excerpts instead.
+    fn workspace_with_one_matching_repository(
+        dir: &tempfile::TempDir,
+        count: usize,
+        keyword: &str,
+    ) -> (AtticServer, HashSet<String>, String) {
+        let server = managed_server(dir);
+        let mut active = HashSet::new();
+        let mut matching = String::new();
+        for repo in 0..count {
+            let root = dir.path().join(format!("repo-{repo:02}"));
+            std::fs::create_dir(&root).unwrap();
+            for file in 0..10 {
+                // The extra words sit past the 240-character snippet, so the
+                // whole hit has to be considered, not just its snippet.
+                let body = if repo == count / 2 {
+                    format!(
+                        "{keyword}close_{file}() {{\n    // {}\n    // payment refund ledger settlement {file}\n}}\n",
+                        "filler ".repeat(40)
+                    )
+                } else {
+                    format!("{keyword}page_{repo}_{file}() {{ /* payment refund */ }}\n")
+                };
+                std::fs::write(root.join(format!("f{file}.rs")), body).unwrap();
+            }
+            server.active_roots.write().unwrap().push(root.clone());
+            let id = server.bootstrap_workspace(&root).unwrap();
+            if repo == count / 2 {
+                matching = id.clone();
+            }
+            active.insert(id);
+        }
+        (server, active, matching)
+    }
+
+    /// Ask [`RANKING_QUERY`]. Every repository must have been read: a skipped
+    /// one would make a ranking or size assertion meaningless.
+    fn ask_ranking_query(
+        server: &AtticServer,
+        active: &HashSet<String>,
+        mode: &str,
+        extra: &[(&str, Value)],
+    ) -> Value {
+        let mut args = vec![("query", json!(RANKING_QUERY)), ("mode", json!(mode))];
+        args.extend_from_slice(extra);
+        let answer = call(server, "context", &args, active).unwrap();
+        assert_eq!(
+            answer["freshness"]["unavailable_repositories"],
+            json!([]),
+            "repositories were skipped"
+        );
+        answer
+    }
+
+    /// Items per repository in a `results` or `evidence` list.
+    fn count_by_repository(items: &Value) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        for item in items.as_array().unwrap() {
+            *counts
+                .entry(item["repository_id"].as_str().unwrap().to_owned())
+                .or_default() += 1;
+        }
+        counts
+    }
+
+    #[test]
+    fn search_ranks_the_matching_repository_above_common_word_repositories() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (server, active, matching) =
+            workspace_with_one_matching_repository(&dir, 20, "pub fn ");
+        let answer = ask_ranking_query(&server, &active, "SEARCH", &[]);
+        let results = answer["results"].as_array().unwrap();
+        assert!(results.len() <= 25, "{}", results.len());
+        let files: HashSet<&str> = results
+            .iter()
+            .filter(|hit| hit["repository_id"] == matching)
+            .map(|hit| hit["path"].as_str().unwrap())
+            .collect();
+        assert!(
+            files.len() >= 8,
+            "only {} of the matching repository's 10 hits are in the top {}",
+            files.len(),
+            results.len()
+        );
+        assert_eq!(results[0]["repository_id"], matching);
+        let mut counts = count_by_repository(&answer["results"]);
+        counts.remove(&matching);
+        assert!(!counts.is_empty(), "other repositories stay visible");
+        assert!(counts.values().all(|hits| *hits == 1), "{counts:?}");
+    }
+
+    #[test]
+    fn excerpts_favor_the_matching_repository() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (server, active, matching) =
+            workspace_with_one_matching_repository(&dir, 20, "pub fn ");
+        let ask = |extra: &[(&str, Value)]| ask_ranking_query(&server, &active, "NORMAL", extra);
+        let alone = ask(&[("repository_id", json!(matching))]);
+        let available = count_by_repository(&alone["evidence"])[&matching];
+
+        let answer = ask(&[("max_bytes", json!(40_000))]);
+        let mut counts = count_by_repository(&answer["evidence"]);
+        assert_eq!(
+            counts.remove(&matching).unwrap_or(0),
+            available,
+            "excerpts of the matching repository were cut; others: {counts:?}"
+        );
+        assert!(!counts.is_empty(), "other repositories stay visible");
+        assert!(counts.values().all(|hits| *hits == 1), "{counts:?}");
+    }
+
+    #[test]
+    fn freshness_block_does_not_displace_the_answer() {
+        for keyword in ["pub fn ", ""] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (server, active, matching) =
+                workspace_with_one_matching_repository(&dir, 22, keyword);
+            let ask = |mode: &str, extra: &[(&str, Value)]| {
+                ask_ranking_query(&server, &active, mode, extra)
+            };
+            let alone = ask("NORMAL", &[("repository_id", json!(matching))]);
+            let available = count_by_repository(&alone["evidence"])[&matching];
+
+            for max_bytes in [8_192, 16_384, 24_576] {
+                let answer = ask("NORMAL", &[("max_bytes", json!(max_bytes))]);
+                let label = format!("{keyword:?} at {max_bytes}: {}", answer["response_budget"]);
+                assert_eq!(answer["result"], "PARTIAL_SUCCESS", "{label}");
+                let counts = count_by_repository(&answer["evidence"]);
+                assert_eq!(counts.get(&matching), Some(&available), "{label}");
+                for item in answer["evidence"].as_array().unwrap() {
+                    let id = item["evidence_id"].as_str().unwrap();
+                    assert!(answer["context"].as_str().unwrap().contains(id), "{label}");
+                }
+                assert!(answer["telemetry"]["response_bytes"].as_u64().unwrap() <= max_bytes);
+                assert_eq!(answer["freshness"]["repository_count"], 22, "{label}");
+                let token = answer["freshness"]["version_token"].clone();
+                ask("FAST", &[("version_token", token)]);
+            }
+
+            let search = ask("SEARCH", &[("max_bytes", json!(16_384))]);
+            assert_eq!(
+                count_by_repository(&search["results"]).get(&matching),
+                Some(&10),
+                "{keyword:?}: {}",
+                search["response_budget"]
+            );
+        }
     }
 
     #[test]

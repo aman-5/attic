@@ -243,6 +243,51 @@ pub(crate) fn collapse_search_results(results: Vec<Value>, limit: usize) -> Vec<
     grouped
 }
 
+/// Merge hits of several repositories: hits containing more of the query's
+/// words first, then by text score. A repository whose best hit contains
+/// fewer words than the overall best keeps one hit, so repositories sharing
+/// only common words cannot crowd out the right one.
+///
+/// Returns the hits, and how many of that rule's omissions would still have
+/// fit within `limit`.
+pub(crate) fn merge_repository_results(
+    mut results: Vec<Value>,
+    limit: usize,
+) -> (Vec<Value>, usize) {
+    fn words(hit: &Value) -> u64 {
+        hit["matched_words"].as_u64().unwrap_or(0)
+    }
+    fn repository(hit: &Value) -> String {
+        hit["repository_id"].as_str().unwrap_or_default().to_owned()
+    }
+    let mut best = HashMap::<String, u64>::new();
+    for hit in &results {
+        let entry = best.entry(repository(hit)).or_default();
+        *entry = (*entry).max(words(hit));
+    }
+    let overall = best.values().copied().max().unwrap_or(0);
+    // Hits of a single repository already arrive ranked.
+    if best.len() > 1 {
+        results.sort_by(|a, b| {
+            let score = |hit: &Value| hit["lexical_score"].as_f64().unwrap_or(0.0);
+            words(b)
+                .cmp(&words(a))
+                .then_with(|| score(b).total_cmp(&score(a)))
+                .then_with(|| repository(a).cmp(&repository(b)))
+        });
+    }
+    let mut merged = collapse_search_results(results, usize::MAX);
+    let found = merged.len();
+    let mut shown = HashSet::new();
+    merged.retain(|hit| {
+        let id = repository(hit);
+        best[&id] == overall || shown.insert(id)
+    });
+    let withheld = (found - merged.len()).min(limit.saturating_sub(merged.len()));
+    merged.truncate(limit);
+    (merged, withheld)
+}
+
 fn empty_search_diagnostics(
     searcher: &attic_retrieval::HybridSearcher<'_>,
     query: &str,
