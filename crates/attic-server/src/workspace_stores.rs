@@ -616,12 +616,13 @@ impl AtticServer {
         ids.sort();
         // R1: every repository is verified current before any of its index
         // data is read; repositories that cannot be verified are reported
-        // and not read. Answers that include workspace relationships also
-        // verify every active repository, because links depend on all of
-        // their dependency files (R4).
+        // and not read. Workspace-wide answers that include relationships
+        // also verify every active repository, because links depend on all of
+        // their dependency files (R4). When one repository is named only that
+        // one is verified, and the answer says so.
         let include_relationships = !search && !explicit_path_scope;
         let mut gate_ids = ids.clone();
-        if include_relationships {
+        if include_relationships && scoped.is_none() {
             gate_ids.extend(active_ids.iter().cloned());
             gate_ids.sort();
             gate_ids.dedup();
@@ -859,6 +860,12 @@ impl AtticServer {
                     .crossrepo_degraded
                     .load(std::sync::atomic::Ordering::SeqCst)
         );
+        if !search
+            && !explicit_path_scope
+            && args.get("repository_id").and_then(Value::as_str).is_some()
+        {
+            payload["relationships_freshness"] = json!("only the named repository was checked");
+        }
         payload["telemetry"] = json!({
             "fanout_ms": fanout_ms,
             "catalog_ms": catalog_ms,

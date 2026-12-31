@@ -292,6 +292,8 @@ whether an answer is current.
   When the full block does not fit `max_bytes`, `context` keeps the answer and
   shortens the block to the token, a repository count and unavailable
   repositories, marked `detail_omitted: "response_limit"`.
+- When one repository is named, only that one is checked. Its answer can still
+  show relationships to others, marked `relationships_freshness`.
 - `expected_branch` / `expected_commit` refuse with `BRANCH_MISMATCH` when a
   different branch is checked out.
 - `at_commit` answers from a named commit (e.g. the deployed production SHA)
