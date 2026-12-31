@@ -2747,7 +2747,7 @@ mod tests {
     #[test]
     fn repositories_are_named_after_their_folder_and_renamed_from_default() {
         let fx = make_store();
-        let root = fx._dir.path().join("HDFC_FormsCommon");
+        let root = fx._dir.path().join("sample_repo");
         std::fs::create_dir_all(&root).unwrap();
         write_file(&root, "a.rs", "fn named_repo_token() {}\n");
         let policy = DiscoveryPolicy::default_git();
@@ -2765,7 +2765,7 @@ mod tests {
         };
 
         let r = index_repository(&s, &root, &policy, &IndexOptions::default()).unwrap();
-        assert_eq!(name_of(&r.repository_id), "HDFC_FormsCommon");
+        assert_eq!(name_of(&r.repository_id), "sample_repo");
 
         // A row left over as "default" by an older build is renamed on the
         // next run; an explicit name still wins.
@@ -2776,7 +2776,7 @@ mod tests {
             })
             .unwrap();
         index_repository(&s, &root, &policy, &IndexOptions::default()).unwrap();
-        assert_eq!(name_of(&r.repository_id), "HDFC_FormsCommon");
+        assert_eq!(name_of(&r.repository_id), "sample_repo");
         let named = IndexOptions {
             repository_name: "forms-common".into(),
             ..Default::default()

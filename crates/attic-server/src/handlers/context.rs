@@ -99,7 +99,13 @@ pub(crate) fn handle_context(
             "context_bytes_before_sharing": documents.iter().map(|doc| doc.text.len()).sum::<usize>(),
             "context_bytes": payload["context"].as_str().map_or(0, str::len),
         });
-        apply_document_budget(&mut payload, &documents, response_limit(args))?;
+        apply_workspace_document_budget(
+            &mut payload,
+            &documents,
+            response_limit(args),
+            SMALL_FRESHNESS_RESERVE,
+            args,
+        )?;
         return context_response_bounded(payload, response_limit(args));
     }
     let (mut payload, document) = prepare_context(
@@ -535,14 +541,151 @@ pub(crate) fn response_limit(args: &HashMap<String, Value>) -> usize {
         .map_or(mode_cap, |bytes| bytes.min(mode_cap))
 }
 
+/// [`apply_document_budget`] for excerpts of several repositories: excerpts
+/// containing more of the query's words are taken first, then by score. A
+/// repository whose best excerpt contains fewer words than the overall best
+/// contributes one excerpt. Relationships link repositories rather than
+/// belong to one, so that limit does not apply to them.
+///
+/// `reserved` bytes stay free for the freshness block attached afterwards.
+pub(crate) fn apply_workspace_document_budget(
+    payload: &mut Value,
+    documents: &[attic_retrieval::context::ContextDocument],
+    max_bytes: usize,
+    reserved: usize,
+    args: &HashMap<String, Value>,
+) -> Result<(), ServerError> {
+    struct Excerpt {
+        position: (usize, usize),
+        repository: String,
+        relationship: bool,
+        words: usize,
+        score: f32,
+    }
+    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+    let query_words = attic_retrieval::query::classify(query)
+        .map_err(|error| ServerError::InvalidArg(error.to_string()))?
+        .extracted
+        .terms;
+    let provenance: HashMap<&str, &Value> = payload["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| Some((item["evidence_id"].as_str()?, item)))
+        .collect();
+    let mut excerpts = Vec::new();
+    for (index, document) in documents.iter().enumerate() {
+        for (section_index, (section, reference)) in
+            document.sections.iter().zip(&document.refs).enumerate()
+        {
+            let source = provenance.get(reference.evidence_id.as_str());
+            let field = |key: &str| source.and_then(|item| item[key].as_str()).unwrap_or("");
+            // A file named in the question is a match even if its text does
+            // not repeat its own name.
+            let text = format!("{}\n{}", field("path"), section.body);
+            excerpts.push(Excerpt {
+                position: (section_index, index),
+                repository: field("repository_id").to_owned(),
+                relationship: reference.source_type == "RELATIONSHIP",
+                words: attic_retrieval::hybrid::count_query_words(&query_words, &text),
+                score: reference.score,
+            });
+        }
+    }
+    let mut best = HashMap::<String, usize>::new();
+    for excerpt in excerpts.iter().filter(|excerpt| !excerpt.relationship) {
+        let entry = best.entry(excerpt.repository.clone()).or_default();
+        *entry = (*entry).max(excerpt.words);
+    }
+    if best.len() < 2 {
+        let order = reading_order(documents);
+        return apply_excerpt_order(payload, documents, max_bytes, reserved, &order);
+    }
+    let overall = best.values().copied().max().unwrap_or(0);
+    excerpts.sort_by(|a, b| {
+        b.words
+            .cmp(&a.words)
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| a.position.cmp(&b.position))
+    });
+    let mut shown = HashSet::new();
+    excerpts.retain(|excerpt| {
+        excerpt.relationship
+            || best[&excerpt.repository] == overall
+            || shown.insert(excerpt.repository.clone())
+    });
+    let order: Vec<_> = excerpts.iter().map(|excerpt| excerpt.position).collect();
+    apply_excerpt_order(payload, documents, max_bytes, reserved, &order)
+}
+
 pub(crate) fn apply_document_budget(
     payload: &mut Value,
     documents: &[attic_retrieval::context::ContextDocument],
     max_bytes: usize,
 ) -> Result<(), ServerError> {
+    let order = reading_order(documents);
+    apply_excerpt_order(
+        payload,
+        documents,
+        max_bytes,
+        SMALL_FRESHNESS_RESERVE,
+        &order,
+    )
+}
+
+/// The first excerpt of every document, then every second one, and so on.
+fn reading_order(documents: &[attic_retrieval::context::ContextDocument]) -> Vec<(usize, usize)> {
+    let mut order: Vec<_> = documents
+        .iter()
+        .enumerate()
+        .flat_map(|(index, document)| {
+            (0..document.sections.len()).map(move |section_index| (section_index, index))
+        })
+        .collect();
+    order.sort_unstable();
+    order
+}
+
+/// Fill the context budget with excerpts in `order`, given as
+/// `(section index, document index)`. An excerpt is taken only if its text,
+/// its evidence and claims, and `reserved` bytes fit together: otherwise
+/// `context_response_bounded` would have to drop every excerpt.
+fn apply_excerpt_order(
+    payload: &mut Value,
+    documents: &[attic_retrieval::context::ContextDocument],
+    max_bytes: usize,
+    reserved: usize,
+    order: &[(usize, usize)],
+) -> Result<(), ServerError> {
     let context_limit = max_bytes / 3;
-    let mut selected = Vec::new();
     let mut used = 0usize;
+    let encoded = |text: &str| Value::from(text).to_string().len();
+    let mut metadata = HashMap::<String, usize>::new();
+    for item in payload["evidence"].as_array().into_iter().flatten() {
+        if let Some(id) = item["evidence_id"].as_str() {
+            *metadata.entry(id.to_owned()).or_default() += item.to_string().len() + 1;
+        }
+    }
+    for claim in payload["claims"].as_array().into_iter().flatten() {
+        for id in claim["evidence_ids"].as_array().into_iter().flatten() {
+            if let Some(id) = id.as_str() {
+                *metadata.entry(id.to_owned()).or_default() += claim.to_string().len() + 1;
+            }
+        }
+    }
+    let fixed: usize = payload
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| {
+            !TRIMMABLE_FIELDS.contains(&key.as_str())
+                && !matches!(key.as_str(), "context" | "evidence" | "claims")
+        })
+        .map(|(key, value)| key.len() + value.to_string().len() + 4)
+        .sum();
+    let mut available = max_bytes
+        .saturating_sub(ENCODING_RESERVE + BUDGET_REPORT_RESERVE)
+        .saturating_sub(fixed + reserved);
     let mut total_sections = 0usize;
     for document in documents {
         if document.sections.len() != document.refs.len() {
@@ -551,41 +694,59 @@ pub(crate) fn apply_document_budget(
             ));
         }
         total_sections += document.sections.len();
-        let overhead = document.prefix.len() + document.suffix.len() + 2;
-        if used.saturating_add(overhead) > context_limit {
-            selected.push(None);
-            continue;
-        }
-        used += overhead;
-        let mut copy = document.clone();
+    }
+    let overhead = |index: usize| documents[index].prefix.len() + documents[index].suffix.len() + 2;
+    let encoded_overhead =
+        |index: usize| encoded(&documents[index].prefix) + encoded(&documents[index].suffix);
+    let without_sections = |index: usize| {
+        let mut copy = documents[index].clone();
         copy.sections.clear();
         copy.refs.clear();
         copy.text.clear();
-        selected.push(Some(copy));
+        copy
+    };
+    // A document's header and disclosures are charged with its first excerpt,
+    // so they never displace an excerpt that ranks higher.
+    let mut selected: Vec<(usize, attic_retrieval::context::ContextDocument)> = Vec::new();
+    for &(section_index, index) in order {
+        let section = &documents[index].sections[section_index];
+        let known = selected.iter().position(|(document, _)| *document == index);
+        let reference = &documents[index].refs[section_index];
+        let mut cost = section.header.len() + section.body.len() + 1;
+        let mut response_cost = encoded(&section.header)
+            + encoded(&section.body)
+            + metadata.get(&reference.evidence_id).copied().unwrap_or(0);
+        if known.is_none() {
+            cost += overhead(index);
+            response_cost += encoded_overhead(index);
+        }
+        if used.saturating_add(cost) > context_limit || response_cost > available {
+            continue;
+        }
+        used += cost;
+        available -= response_cost;
+        let slot = known.unwrap_or_else(|| {
+            selected.push((index, without_sections(index)));
+            selected.len() - 1
+        });
+        let copy = &mut selected[slot].1;
+        copy.sections.push(section.clone());
+        copy.refs.push(reference.clone());
     }
-    let max_sections = documents
-        .iter()
-        .map(|document| document.sections.len())
-        .max()
-        .unwrap_or(0);
-    for section_index in 0..max_sections {
-        for (index, document) in documents.iter().enumerate() {
-            let Some(copy) = selected[index].as_mut() else {
-                continue;
-            };
-            let Some(section) = document.sections.get(section_index) else {
-                continue;
-            };
-            let cost = section.header.len() + section.body.len() + 1;
-            if used.saturating_add(cost) > context_limit {
-                continue;
-            }
-            used += cost;
-            copy.sections.push(section.clone());
-            copy.refs.push(document.refs[section_index].clone());
+    for index in 0..documents.len() {
+        if selected.iter().all(|(document, _)| *document != index)
+            && used.saturating_add(overhead(index)) <= context_limit
+            && encoded_overhead(index) <= available
+        {
+            used += overhead(index);
+            available -= encoded_overhead(index);
+            selected.push((index, without_sections(index)));
         }
     }
-    let documents = selected.into_iter().flatten().collect::<Vec<_>>();
+    let documents = selected
+        .into_iter()
+        .map(|(_, document)| document)
+        .collect::<Vec<_>>();
     let retained = documents
         .iter()
         .flat_map(|doc| doc.refs.iter())
@@ -634,6 +795,28 @@ pub(crate) fn apply_document_budget(
     Ok(())
 }
 
+/// Bytes kept free for the size telemetry added while encoding.
+const ENCODING_RESERVE: usize = 256;
+/// Bytes kept free for `response_budget` and the emptied trimmable fields.
+const BUDGET_REPORT_RESERVE: usize = 512;
+/// Bytes kept free for the freshness block of a single repository, for
+/// callers that fit an answer before that block is known.
+const SMALL_FRESHNESS_RESERVE: usize = 512;
+/// Fields `context_response_bounded` shortens, in order, before it gives up
+/// any excerpt.
+const TRIMMABLE_FIELDS: [&str; 5] = [
+    "evidence_dropped",
+    "repository_answers",
+    "results",
+    "matches",
+    "plan_ids",
+];
+
+/// Whether `context_response_bounded` would keep all of `payload`.
+pub(crate) fn fits_response(payload: &Value, max_bytes: usize) -> bool {
+    payload.to_string().len() <= max_bytes.saturating_sub(ENCODING_RESERVE)
+}
+
 pub(crate) fn context_response_bounded(
     mut payload: Value,
     max_bytes: usize,
@@ -644,14 +827,8 @@ pub(crate) fn context_response_bounded(
             "omitted_evidence": 0, "omitted_claims": 0,
         });
     }
-    let remaining = max_bytes.saturating_sub(256);
-    for field in [
-        "evidence_dropped",
-        "repository_answers",
-        "results",
-        "matches",
-        "plan_ids",
-    ] {
+    let remaining = max_bytes.saturating_sub(ENCODING_RESERVE);
+    for field in TRIMMABLE_FIELDS {
         loop {
             if serde_json::to_vec(&payload)?.len() <= remaining {
                 break;

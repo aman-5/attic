@@ -3015,6 +3015,16 @@ fn mcp_initialize_handshake() {
 }
 
 #[test]
+fn egm_tools_are_listed_only_while_planning_is_enabled() {
+    let listed = |enabled: bool, name: &str| listed_tools(enabled).iter().any(|t| t.name == name);
+    for name in ["egm", "answer_review"] {
+        assert!(listed(true, name), "{name}");
+        assert!(!listed(false, name), "{name}");
+    }
+    assert!(listed(false, "context"));
+}
+
+#[test]
 fn mcp_tools_list() {
     let bin = require_binary();
     let tmp = TempDir::new().unwrap();

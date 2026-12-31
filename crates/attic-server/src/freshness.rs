@@ -154,13 +154,31 @@ impl GatePass {
         }
     }
 
-    /// The `freshness` block attached to every gated response.
+    /// Bytes to keep free in a response for this pass's compact block.
+    pub(crate) fn reserved_bytes(
+        &self,
+        args: &HashMap<String, Value>,
+    ) -> Result<usize, ServerError> {
+        let token = self.token(VersionToken::parse(args)?.as_ref(), None);
+        let block = json!({"freshness": compact_freshness(&self.to_json(&token))});
+        Ok(block.to_string().len())
+    }
+
+    /// The `freshness` block attached to every gated response. Lists only
+    /// repositories that were re-indexed or have uncertain files.
     pub(crate) fn to_json(&self, token: &VersionToken) -> Value {
         json!({
             "version_token": token.encode(),
-            "repositories": self.repos.iter().map(|r| json!({
+            "verified_repository_count": self.repos.len(),
+            "repositories": self.repos.iter().filter(|r| {
+                r.outcome.files_reindexed > 0 || !r.outcome.uncertain.is_empty()
+            }).map(|r| json!({
                 "repository_id": r.id,
-                "source_label": r.outcome.source_label,
+                "source_label": {
+                    "kind": r.outcome.source_label.kind,
+                    "branch": r.outcome.source_label.branch,
+                    "commit": r.outcome.source_label.commit,
+                },
                 "verification": {
                     "status": if r.outcome.full_hash { "full_hash" } else { "verified" },
                     "checked_at_ms": chrono_ms(),
@@ -528,6 +546,20 @@ impl AtticServer {
     }
 }
 
+/// The `freshness` block without per-repository detail: the token and counts
+/// still prove which version was read.
+pub(crate) fn compact_freshness(freshness: &Value) -> Value {
+    let repository_count = freshness["verified_repository_count"]
+        .as_u64()
+        .unwrap_or_else(|| freshness["repositories"].as_array().map_or(0, Vec::len) as u64);
+    json!({
+        "version_token": freshness["version_token"],
+        "repository_count": repository_count,
+        "unavailable_repositories": freshness["unavailable_repositories"],
+        "detail_omitted": "response_limit",
+    })
+}
+
 /// Add `freshness` to a successful JSON tool result (non-JSON / error
 /// results are returned unchanged).
 pub(crate) fn attach_freshness(result: CallToolResult, freshness: &Value) -> CallToolResult {
@@ -543,26 +575,16 @@ pub(crate) fn attach_freshness(result: CallToolResult, freshness: &Value) -> Cal
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(mut map)) => {
             map.insert("freshness".into(), freshness.clone());
-            let payload = Value::Object(map);
+            let mut payload = Value::Object(map);
             // Responses with a byte budget are re-bounded so the freshness
-            // block counts against the limit and telemetry stays exact.
+            // block counts against the limit and telemetry stays exact. The
+            // full block is used only when nothing has to be cut for it.
             if let Some(max) = payload["response_budget"]["max_bytes"].as_u64() {
-                if let Ok(bounded) = crate::handlers::context::context_response_bounded(
-                    payload.clone(),
-                    max as usize,
-                ) {
-                    return bounded;
+                let max = max as usize;
+                if !crate::handlers::context::fits_response(&payload, max) {
+                    payload["freshness"] = compact_freshness(freshness);
                 }
-                // Too large even after trimming results: keep only the
-                // token and counts (the answer still proves its version).
-                let mut compact = payload;
-                compact["freshness"] = json!({
-                    "version_token": freshness["version_token"],
-                    "repository_count": freshness["repositories"].as_array().map_or(0, Vec::len),
-                    "unavailable_repositories": freshness["unavailable_repositories"],
-                    "detail_omitted": "response_limit",
-                });
-                return crate::handlers::context::context_response_bounded(compact, max as usize)
+                return crate::handlers::context::context_response_bounded(payload, max)
                     .unwrap_or(result);
             }
             CallToolResult::success(vec![ContentBlock::text(payload.to_string())])

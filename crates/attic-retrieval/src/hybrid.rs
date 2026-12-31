@@ -1,6 +1,6 @@
 //! Lexical file search for the public `search` API.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use attic_storage::{
@@ -106,6 +106,9 @@ pub struct HybridSearchResult {
     pub match_type: MatchType,
     pub rrf_score: f64,
     pub lexical_score: Option<f64>,
+    /// How many of the query's words the whole hit (not just `snippet`)
+    /// contains. Comparable across repositories, unlike the other scores.
+    pub matched_words: usize,
 }
 
 /// Results from one lexical search.
@@ -148,10 +151,48 @@ impl<'a> HybridSearcher<'a> {
                 opts.exclude_root_readme,
             )
         })?;
-        Ok(HybridSearchResponse {
-            results: lexical_results(hits, opts.result_limit),
-        })
+        // Operators are not words, so only the literal terms are classified.
+        let literal_terms = search_diagnostic_terms(query)?.join(" ");
+        let words = crate::query::classify(&literal_terms)?.extracted.terms;
+        let matched: HashMap<String, usize> = hits
+            .iter()
+            .map(|hit| {
+                (
+                    hit.retrieval_unit_id.clone(),
+                    count_query_words(&words, &hit.body),
+                )
+            })
+            .collect();
+        let mut results = lexical_results(hits, opts.result_limit);
+        for result in &mut results {
+            result.matched_words = matched[&result.retrieval_unit_id];
+        }
+        Ok(HybridSearchResponse { results })
     }
+}
+
+/// How many of `words` occur in `text`. Whole tokens are compared, split like
+/// the FTS index splits them, so `pay` does not match `payment`.
+pub fn count_query_words(words: &[String], text: &str) -> usize {
+    let text = spaced_tokens(text);
+    words
+        .iter()
+        .map(|word| spaced_tokens(word))
+        .filter(|word| word != " " && text.contains(word.as_str()))
+        .count()
+}
+
+/// Lowercase alphanumeric tokens, each surrounded by single spaces.
+fn spaced_tokens(text: &str) -> String {
+    let mut spaced = String::from(" ");
+    for token in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+    {
+        spaced.push_str(&token.to_lowercase());
+        spaced.push(' ');
+    }
+    spaced
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -403,6 +444,7 @@ fn lexical_results(fts: Vec<FtsSearchResult>, result_limit: usize) -> Vec<Hybrid
                 match_type: MatchType::Lexical,
                 rrf_score: 1.0 / (K_RRF + rank),
                 lexical_score: Some(hit.score),
+                matched_words: 0,
             });
     }
     let mut results: Vec<_> = by_unit.into_values().collect();
@@ -466,6 +508,17 @@ mod tests {
             MAX_SNIPPET_CHARS + 1
         );
         assert_eq!(results[0].lexical_score, Some(10.0));
+    }
+
+    #[test]
+    fn query_words_are_counted_as_whole_tokens() {
+        let words = ["pay", "first_token", "Ledger.close()", "->"].map(str::to_owned);
+        assert_eq!(count_query_words(&words, "payment first_token_two"), 1);
+        assert_eq!(
+            count_query_words(&words, "PAY; ledger.close(first-token)"),
+            3
+        );
+        assert_eq!(count_query_words(&words, "token first"), 0);
     }
 
     #[test]

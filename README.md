@@ -284,10 +284,16 @@ whether an answer is current.
 
 - Unchanged files are recognized by size, timestamps and file id without being
   read (Git's racy-file rule protects edits made right after a check).
-- Every response carries a `freshness` block: which code was used
-  (`branch` + `commit`, or a folder fingerprint) and a `version_token`.
+- Every response carries a `freshness` block: a `version_token`, how many
+  repositories were verified, and the `branch` + `commit` of those that were
+  re-indexed or have unreadable files.
   Pass the token to later calls of the same answer; if the code changed in
   between, the call fails with `VERSION_EXPIRED` instead of mixing versions.
+  When the full block does not fit `max_bytes`, `context` keeps the answer and
+  shortens the block to the token, a repository count and unavailable
+  repositories, marked `detail_omitted: "response_limit"`.
+- When one repository is named, only that one is checked. Its answer can still
+  show relationships to others, marked `relationships_freshness`.
 - `expected_branch` / `expected_commit` refuse with `BRANCH_MISMATCH` when a
   different branch is checked out.
 - `at_commit` answers from a named commit (e.g. the deployed production SHA)
@@ -329,7 +335,7 @@ explicit dependency contracts remain grounded in source evidence.
 
 | Tool | What it does |
 |---|---|
-| `egm` | Always-available EGM activation status, user enable/disable commands, and mode-aware host reviewer guidance |
+| `egm` | EGM activation status (listed, like `answer_review`, only while EGM is enabled), user enable/disable commands, and mode-aware host reviewer guidance |
 | `answer_review` | Deliver bounded sanitized source evidence and finalize clean or explicitly limited host-attested codebase-answer reviews |
 | `context` | Evidence-backed answers (`FAST` / `NORMAL` / `DEEP`), lexical `SEARCH`, or bounded syntactic `REFERENCES` |
 | `file` | Bounded, secret-scanned live-file ranges (or up to 16 `ranges` in one call), JSON pointers and indexed units; JSON outlines and in-file literal/regex search |
@@ -416,6 +422,11 @@ SEARCH and REFERENCES, and 256 KiB for DEEP. Pass `max_bytes` (8192-262144)
 to lower the cap for one call; it never raises the mode cap. Omitted material
 and narrowing or continuation guidance appear in `response_budget`.
 See [response quality and latency diagnosis](docs/PERFORMANCE.md).
+
+Across several repositories, `SEARCH` hits and answer excerpts are ordered by
+how many of the query's words they contain, then by score. A repository whose
+best match contains fewer words than the overall best contributes one hit or
+excerpt; pass `repository` to see the rest of it.
 
 `SEARCH` combines adjacent terms with ranked OR; `match_mode: "all"` restores
 strict adjacent-term matching. Quoted phrases, uppercase `AND`/`OR`/binary
